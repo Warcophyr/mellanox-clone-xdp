@@ -143,6 +143,12 @@ static inline bool mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq,
   }
 
   xdptxd->dma_addr = dma_addr;
+  /* The program's metadata travels with the frame: xdp_convert_buff_to_frame()
+   * puts the xdp_frame at data_hard_start and refuses the conversion unless it
+   * fits in front of the metadata. Hand the length down so that
+   * mlx5e_xdp_read_tx_desc() can look for a stamped A-XDP TX descriptor there.
+   */
+  xdptxd->meta_len = xdpf->metasize;
 
   if (unlikely(!INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
                                 mlx5e_xmit_xdp_frame, sq, xdptxd, 0, NULL)))
@@ -471,9 +477,26 @@ mlx5e_xmit_xdp_frame_mpwqe(struct mlx5e_xdpsq *sq,
                          ? xdptxdf->dma_arr[0]
                          : page_pool_get_dma_addr(skb_frag_page(frag)) +
                                skb_frag_off(frag);
+      /* No metadata in front of a fragment. Set explicitly: @tmp is not
+       * zero-initialised, and an uninitialised meta_len would be read as a
+       * descriptor length.
+       */
+      tmp.meta_len = 0;
       p = &tmp;
     }
   }
+
+  /* A stamped A-XDP TX descriptor (en/xdp.h) can only reach the NIC through
+   * the regular-WQE path: an MPWQE session shares one eseg between many
+   * packets, so there is no per-packet inline header or flow tag to give. Say
+   * so once instead of dropping the request on the floor -- MPWQE is turned
+   * off with `ethtool --set-priv-flags <dev> xdp_tx_mpwqe off`.
+   */
+  if (unlikely(xdptxd->meta_len >= AXDP_TX_DESC_LEN &&
+               ((const u32 *)((const char *)xdptxd->data -
+                              xdptxd->meta_len))[2] == AXDP_TX_MAGIC))
+    pr_warn_ratelimited(
+        "mlx5e: XDP TX descriptor ignored, xdp_tx_mpwqe is on\n");
 
   if (unlikely(p->len > sq->hw_mtu)) {
     stats->err++;
@@ -520,6 +543,82 @@ INDIRECT_CALLABLE_SCOPE int mlx5e_xmit_xdp_frame_check(struct mlx5e_xdpsq *sq) {
   return mlx5e_xmit_xdp_frame_check_stop_room(sq, 1);
 }
 
+/* Same situation as the regular TX path (MLX5_UNSAFE_MEMCPY_DISCLAIMER in
+ * en_tx.c): a WQE inline header longer than two bytes deliberately runs past
+ * the eseg->inline_hdr.start flex member into the WQE segments that follow,
+ * which CONFIG_FORTIFY_SOURCE reports as a field-spanning write.
+ *
+ * The size is bounds-checked in mlx5e_xdp_read_tx_desc() below, and that check
+ * is the only thing standing between a BPF program and the WQ ring. Do not
+ * weaken it.
+ */
+#define MLX5E_XDP_UNSAFE_MEMCPY_DISCLAIMER                                     \
+  "Bounds-checked in mlx5e_xdp_read_tx_desc(); intentionally crosses the "     \
+  "eseg->inline_hdr.start flex array boundary."
+
+/* Read the A-XDP TX descriptor a program stamped into its metadata area
+ * (layout in en/xdp.h) and hand back a pair that is always safe to use.
+ * {0, 0} means "no descriptor", which is exactly the pre-A-XDP behaviour: the
+ * driver's own inlining and no TX flow tag.
+ *
+ * Never trust the length: it lives in a page the BPF program can write, so
+ * handing it straight to memcpy() is kernel memory corruption. Only
+ * xdptxd->meta_len bytes in front of the packet are known to be ours, and only
+ * the XDP_TX paths set that at all -- see the field in en/txrx.h.
+ */
+static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
+                                   struct mlx5e_xmit_data *xdptxd, u32 *tag,
+                                   u16 *inline_hdr_size) {
+  u32 *desc, size, room;
+
+  *tag = 0;
+  *inline_hdr_size = 0;
+
+  if (xdptxd->meta_len < AXDP_TX_DESC_LEN)
+    return;
+
+  desc = (u32 *)((char *)xdptxd->data - xdptxd->meta_len);
+  if (desc[2] != AXDP_TX_MAGIC)
+    return;
+
+  /* Consume the magic, so that a recycled page cannot replay this descriptor
+   * for a later packet whose program widened data_meta but stamped nothing.
+   */
+  desc[2] = 0;
+
+  room = xdptxd->meta_len - (u32)AXDP_TX_DESC_LEN;
+  size = desc[1];
+  /* Bounded by the hard cap and by the meta bytes actually present. Not by
+   * xdptxd->len: the NIC *prepends* the inline header to the DMA'd bytes, so
+   * the packet length says nothing about how long the header may be -- a
+   * program that shortens the packet with bpf_xdp_adjust_head() to replace its
+   * head legitimately has len < inline_hdr_size. The resulting frame size is
+   * checked against sq->hw_mtu by the caller.
+   */
+  if (size > MLX5E_XDP_MAX_INLINE || size > room) {
+    pr_warn_ratelimited("mlx5e: rejecting XDP inline header of %u bytes (max "
+                        "%u, meta room %u)\n",
+                        size, (u32)MLX5E_XDP_MAX_INLINE, room);
+    sq->stats->err++;
+    return;
+  }
+
+  /* The min-inline path strips MLX5E_XDP_MIN_INLINE bytes off the DMA and
+   * inlines them itself; a program-supplied header would silently replace them
+   * with unrelated bytes. Refuse rather than corrupt the packet.
+   */
+  if (size && sq->min_inline_mode != MLX5_INLINE_MODE_NONE) {
+    pr_warn_ratelimited(
+        "mlx5e: XDP inline header needs min_inline_mode NONE (is %d)\n",
+        sq->min_inline_mode);
+    sq->stats->err++;
+    return;
+  }
+
+  *tag = desc[0];
+  *inline_hdr_size = (u16)size;
+}
+
 INDIRECT_CALLABLE_SCOPE bool
 mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
                      int check_result, struct xsk_tx_metadata *meta) {
@@ -541,13 +640,32 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
   bool linear;
   u16 pi;
 
+  /* The TX offload the program asked for, or {NULL, 0, 0}. */
+  const u8 *axdp_hdr;
+  u16 axdp_hdr_sz;
+  u32 axdp_tag;
+  /* Total bytes inlined into the WQE, and the DS they take up beyond the two
+   * that fit in the eseg itself. inline_hdr_sz (taken off the front of the
+   * packet, the driver's doing) and axdp_hdr_sz (prepended to the packet, the
+   * program's doing) are mutually exclusive: mlx5e_xdp_read_tx_desc() refuses
+   * a program header unless min_inline_mode is NONE.
+   */
+  u16 total_inline, inline_ds;
+
   struct mlx5e_xdpsq_stats *stats = sq->stats;
+
+  mlx5e_xdp_read_tx_desc(sq, xdptxd, &axdp_tag, &axdp_hdr_sz);
+  axdp_hdr = axdp_hdr_sz
+                 ? (const u8 *)xdptxd->data - xdptxd->meta_len + AXDP_TX_DESC_LEN
+                 : NULL;
 
   inline_ok = sq->min_inline_mode == MLX5_INLINE_MODE_NONE ||
               dma_len >= MLX5E_XDP_MIN_INLINE;
   frags_size = xdptxd->has_frags ? xdptxdf->sinfo->xdp_frags_size : 0;
 
-  if (unlikely(!inline_ok || sq->hw_mtu < dma_len + frags_size)) {
+  /* axdp_hdr_sz counts towards the frame the NIC puts on the wire. */
+  if (unlikely(!inline_ok ||
+               sq->hw_mtu < dma_len + frags_size + axdp_hdr_sz)) {
     stats->err++;
     return false;
   }
@@ -557,24 +675,42 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
     inline_hdr_sz = MLX5E_XDP_MIN_INLINE;
 
   linear = !!(dma_len - inline_hdr_sz);
-  ds_cnt = MLX5E_TX_WQE_EMPTY_DS_COUNT + linear + !!inline_hdr_sz;
+  total_inline = inline_hdr_sz + axdp_hdr_sz;
+  /* For the driver's own 18-byte min-inline header this comes out as 1, i.e.
+   * the !!inline_hdr_sz it replaces.
+   */
+  inline_ds = total_inline > sizeof(eseg->inline_hdr.start)
+                  ? DIV_ROUND_UP(total_inline - sizeof(eseg->inline_hdr.start),
+                                 MLX5_SEND_WQE_DS)
+                  : 0;
+  ds_cnt = MLX5E_TX_WQE_EMPTY_DS_COUNT + inline_ds + linear;
 
-  /* check_result must be 0 if sinfo is passed. */
-  if (!check_result) {
-    int stop_room = 1;
-
-    if (xdptxd->has_frags) {
-      ds_cnt += xdptxdf->sinfo->nr_frags;
-      num_frags = xdptxdf->sinfo->nr_frags;
-      num_wqebbs = DIV_ROUND_UP(ds_cnt, MLX5_SEND_WQEBB_NUM_DS);
-      /* Assuming MLX5_CAP_GEN(mdev, max_wqe_sz_sq) is big
-       * enough to hold all fragments.
-       */
-      stop_room = MLX5E_STOP_ROOM(num_wqebbs);
-    }
-
-    check_result = mlx5e_xmit_xdp_frame_check_stop_room(sq, stop_room);
+  if (xdptxd->has_frags) {
+    ds_cnt += xdptxdf->sinfo->nr_frags;
+    num_frags = xdptxdf->sinfo->nr_frags;
   }
+  /* Derive num_wqebbs from ds_cnt rather than computing it separately, so the
+   * two cannot disagree. It matters now that ds_cnt is no longer bounded by a
+   * single WQEBB on the linear path: a 64-byte program header takes seven DS,
+   * and reserving room for one WQEBB would let the ring wrap onto itself.
+   *
+   * Assuming MLX5_CAP_GEN(mdev, max_wqe_sz_sq) is big enough to hold all
+   * fragments.
+   */
+  num_wqebbs = DIV_ROUND_UP(ds_cnt, MLX5_SEND_WQEBB_NUM_DS);
+  if (unlikely(num_wqebbs > MLX5_SEND_WQE_MAX_WQEBBS)) {
+    stats->err++;
+    return false;
+  }
+
+  /* check_result must be 0 if sinfo is passed -- and so it is if a program
+   * header is: only mlx5e_xmit_xdp_buff() fills in meta_len, and it always
+   * passes 0, so the stop room below is always computed with num_wqebbs in
+   * hand.
+   */
+  if (!check_result)
+    check_result =
+        mlx5e_xmit_xdp_frame_check_stop_room(sq, MLX5E_STOP_ROOM(num_wqebbs));
   if (unlikely(check_result < 0))
     return false;
 
@@ -595,6 +731,16 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
     dma_len -= inline_hdr_sz;
     dma_addr += inline_hdr_sz;
     dseg++;
+  } else if (axdp_hdr_sz) {
+    /* The program's header. Nothing comes off the DMA for it -- the NIC
+     * prepends it to the packet, which is the whole point: no byte of the
+     * packet is copied or moved to make room. It runs past
+     * eseg->inline_hdr.start into the inline_ds segments accounted for above,
+     * hence unsafe_memcpy().
+     */
+    unsafe_memcpy(eseg->inline_hdr.start, axdp_hdr, axdp_hdr_sz,
+                  MLX5E_XDP_UNSAFE_MEMCPY_DISCLAIMER);
+    dseg += inline_ds;
   }
 
   /* write the dma part */
@@ -611,9 +757,13 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
     int i;
 
     memset(&cseg->trailer, 0, sizeof(cseg->trailer));
+    /* Stops short of the inline_hdr union, so any header copied above
+     * survives -- but it does clear flow_table_metadata, hence the order.
+     */
     memset(eseg, 0, sizeof(*eseg) - sizeof(eseg->trailer));
 
-    eseg->inline_hdr.sz = cpu_to_be16(inline_hdr_sz);
+    eseg->flow_table_metadata = (__force __be32)axdp_tag;
+    eseg->inline_hdr.sz = cpu_to_be16(total_inline);
 
     for (i = 0; i < num_frags; i++) {
       skb_frag_t *frag = &xdptxdf->sinfo->frags[i];
@@ -638,9 +788,24 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
 
     sq->pc += num_wqebbs;
   } else {
+    /* The fixed fields of this WQE were pre-initialised once at SQ open time
+     * (mlx5e_open_xdpsq()), which holds only as long as every packet through
+     * the SQ has the same geometry. A program-supplied inline header changes
+     * ds_cnt, inline_hdr.sz and flow_table_metadata for this slot, and slots
+     * come back around, so write all of them on every packet: left to the
+     * prefill, the next packet to land here would inherit the previous one's
+     * header length and tag.
+     */
+    cseg->qpn_ds = cpu_to_be32((sq->sqn << 8) | ds_cnt);
     cseg->fm_ce_se = 0;
+    eseg->flow_table_metadata = (__force __be32)axdp_tag;
+    eseg->inline_hdr.sz = cpu_to_be16(total_inline);
+    sq->db.wqe_info[pi] = (struct mlx5e_xdp_wqe_info){
+        .num_wqebbs = num_wqebbs,
+        .num_pkts = 1,
+    };
 
-    sq->pc++;
+    sq->pc += num_wqebbs;
   }
 
   xsk_tx_metadata_request(meta, &mlx5e_xsk_tx_metadata_ops, eseg);

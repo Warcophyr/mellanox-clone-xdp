@@ -40,6 +40,46 @@
 
 #define MLX5E_XDP_MIN_INLINE (ETH_HLEN + VLAN_HLEN)
 
+/* Largest program-supplied WQE inline header we accept. Keep in sync with
+ * AXDP_TX_MAX_INLINE on the BPF side (examples/inline-clone/axdp_tx.h). A hard
+ * ceiling anyway: the resulting WQE must still fit MLX5_SEND_WQE_MAX_WQEBBS.
+ */
+#define MLX5E_XDP_MAX_INLINE 64
+
+/* ---- A-XDP TX descriptor -------------------------------------------------
+ * A program that returns XDP_TX / XDP_CLONE_TX may ask for a TX offload by
+ * stamping three words at data_meta (axdp_tx.h: axdp_stamp_tx()):
+ *
+ *   word 0  flow_table_metadata tag -> eseg->flow_table_metadata, which TX
+ *           flow-table rules match on
+ *   word 1  inline_hdr_size: bytes of WQE inline header sitting at
+ *           data_meta + AXDP_TX_DESC_LEN
+ *   word 2  AXDP_TX_MAGIC
+ *
+ * The point of the inline header is that the NIC *prepends* it to the DMA'd
+ * packet: the packet itself is never copied or moved to make room. A program
+ * pushes a header by writing it into its own metadata area, and turns the push
+ * into a replace by dropping the same number of bytes off the front with
+ * bpf_xdp_adjust_head().
+ *
+ * The magic word is what tells a stamped descriptor apart from unrelated
+ * metadata -- the clone id this driver publishes, or whatever the program left
+ * behind on a path that does not want a TX offload -- and
+ * mlx5e_xdp_read_tx_desc() bounds inline_hdr_size. Do not remove either: an
+ * unvalidated length here is copied straight into the WQ ring past
+ * eseg->inline_hdr.start, i.e. kernel memory corruption.
+ *
+ * Only the regular-WQE TX path carries the descriptor. With xdp_tx_mpwqe on a
+ * single-buffer packet goes through mlx5e_xmit_xdp_frame_mpwqe() instead,
+ * which shares one eseg between many packets and so has nowhere to put it; it
+ * warns once rather than ignoring the request quietly.
+ *
+ * Keep in sync with the BPF-side helpers in examples/inline-clone/axdp_tx.h.
+ */
+#define AXDP_TX_MAGIC      0xa7d9c0deu
+#define AXDP_TX_DESC_WORDS 3
+#define AXDP_TX_DESC_LEN   (AXDP_TX_DESC_WORDS * sizeof(u32))
+
 #define MLX5E_XDP_INLINE_WQE_MAX_DS_CNT 16
 #define MLX5E_XDP_INLINE_WQE_SZ_THRSD \
 	(MLX5E_XDP_INLINE_WQE_MAX_DS_CNT * MLX5_SEND_WQE_DS - \

@@ -81,6 +81,17 @@ struct mlx5e_xmit_data {
   void *data;
   u32 len : 31;
   u32 has_frags : 1;
+  /* Bytes of XDP metadata sitting immediately in front of @data, i.e. what the
+   * BPF program left at data_meta. Only the XDP_TX / XDP_CLONE_TX paths fill
+   * it in, because only there is the metadata this driver's own program wrote:
+   * that is where an A-XDP TX descriptor may be stamped (see en/xdp.h).
+   *
+   * Zero everywhere else -- the XSK paths and mlx5e_xdp_xmit(), where the
+   * metadata belongs to some other device's program and must not be read as a
+   * descriptor. Every caller builds its mlx5e_xmit_data with = {}, so leaving
+   * it alone is the safe default.
+   */
+  u16 meta_len;
 };
 
 struct mlx5e_xmit_data_frags {

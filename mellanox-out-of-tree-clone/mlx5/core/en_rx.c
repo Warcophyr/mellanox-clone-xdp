@@ -1705,6 +1705,12 @@ static inline bool mlx5e_xmit_xdp_buff(struct mlx5e_xdpsq *sq,
   }
 
   xdptxd->dma_addr = dma_addr;
+  /* The program's metadata travels with the frame: xdp_convert_buff_to_frame()
+   * puts the xdp_frame at data_hard_start and refuses the conversion unless it
+   * fits in front of the metadata. Hand the length down so that
+   * mlx5e_xdp_read_tx_desc() can look for a stamped A-XDP TX descriptor there.
+   */
+  xdptxd->meta_len = xdpf->metasize;
 
   if (unlikely(!INDIRECT_CALL_2(sq->xmit_xdp_frame, mlx5e_xmit_xdp_frame_mpwqe,
                                 mlx5e_xmit_xdp_frame, sq, xdptxd, 0, NULL)))
@@ -1812,12 +1818,23 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
                    sizeof(num_copy))) {
         act = XDP_ABORTED;
       } else {
+        /* The copy count goes in the four bytes in front of the data, which is
+         * where a program that wants a TX offload for the *original* would
+         * have stamped its A-XDP descriptor (en/xdp.h). Writing here after the
+         * run therefore takes the original's descriptor away: the original of
+         * a clone batch is transmitted plainly, and a program stamps on the
+         * copies, each of which gets its own run below.
+         */
         mxbuf.xdp.data_meta = xdp->data - sizeof(num_copy);
         __builtin_memcpy(mxbuf.xdp.data_meta, &num_copy, sizeof(num_copy));
       }
-    } else {
-      mxbuf.xdp.data_meta = xdp->data;
     }
+    /* No reset of data_meta for the other actions: it stays exactly where the
+     * program left it. A program returning XDP_TX may have stamped an A-XDP TX
+     * descriptor there, and moving data_meta back to data would silently
+     * discard it -- while for XDP_PASS, leaving it alone is what standard XDP
+     * does with bpf_xdp_adjust_meta() anyway.
+     */
 
     switch (act) {
     case XDP_CLONE_PASS: {
@@ -1931,16 +1948,26 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
       struct page *page[MLX5E_MAX_XDP_CLONES];
       void *copy_va[MLX5E_MAX_XDP_CLONES];
       struct xdp_buff copy_xdp[MLX5E_MAX_XDP_CLONES];
+      /* Which copy pages we still hold the only reference to. Once a copy has
+       * gone to the XDP SQ or to xdp_do_redirect(), the completion path owns
+       * it, and releasing it again underflows the page_pool refcount
+       * (WARN_ON(ret < 0) in page_pool_unref_page()).
+       */
+      bool own[MLX5E_MAX_XDP_CLONES];
 
       // start_time = ktime_get();
       for (int i = 0; i < num_copy; i++) {
 
         page[i] = page_pool_dev_alloc_pages(rq->page_pool);
         if (!page[i]) {
-          trace_xdp_exception(rq->netdev, prog, actcpy);
+          trace_xdp_exception(rq->netdev, prog, XDP_ABORTED);
           rq->stats->xdp_drop++;
+          /* Release the copies allocated so far, or they leak. */
+          while (--i >= 0)
+            page_pool_unref_page(page[i], 1);
           return NULL;
         }
+        own[i] = true;
 
         // Copy packet data to new buffer
         copy_va[i] = page_address(page[i]);
@@ -1954,6 +1981,8 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
       struct sk_buff *skbcpy;
       for (int i = 0; i < num_copy; i++) {
         int __num_copy = i + 1;
+        bool aborted = false;
+
         if (unlikely(
                 (size_t)((char *)xdp->data - (char *)xdp->data_hard_start) <
                 sizeof(__num_copy))) {
@@ -1965,7 +1994,9 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
                          sizeof(__num_copy));
         mlx5e_xdp_clone_req_reset();
         actcpy = bpf_prog_run_xdp(prog, &copy_xdp[i]);
-        copy_xdp[i].data_meta = copy_xdp[i].data;
+        /* data_meta is left where the program put it: it may hold a stamped
+         * A-XDP TX descriptor that mlx5e_xmit_xdp_buff() is about to consume.
+         */
         if (actcpy > 4) {
           goto xdp_clone_pass_abort_cpy;
         }
@@ -1981,40 +2012,56 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
           skb_reserve(skbcpy, rx_headroom);
           skb_put_data(skbcpy, copy_xdp[i].data, cqe_bcnt);
 
-          if (metasize)
+          if (metasize) {
+            /* skb_put_data() copied the packet, not the headroom in front of
+             * it, so the metadata has to be copied over separately --
+             * otherwise skb_metadata_set() hands the stack whatever was left
+             * in a freshly allocated skb head.
+             */
+            __builtin_memcpy(skbcpy->data - metasize,
+                             (char *)copy_xdp[i].data - metasize, metasize);
             skb_metadata_set(skbcpy, metasize);
+          }
 
           /* queue up for recycling/reuse */
           skb_mark_for_recycle(skbcpy);
-          if (skbcpy) {
 
-            mlx5e_complete_rx_cqe(rq, cqe, cqe_bcnt, skbcpy);
+          mlx5e_complete_rx_cqe(rq, cqe, cqe_bcnt, skbcpy);
 
-            if (mlx5e_cqe_regb_chain(cqe))
-              if (!mlx5e_tc_update_skb_nic(cqe, skbcpy)) {
-                dev_kfree_skb_any(skbcpy);
-                goto xdp_clone_pass_exit;
-              }
+          if (mlx5e_cqe_regb_chain(cqe))
+            if (!mlx5e_tc_update_skb_nic(cqe, skbcpy)) {
+              dev_kfree_skb_any(skbcpy);
+              aborted = true;
+              break;
+            }
 
-            napi_gro_receive(rq->cq.napi, skbcpy);
-          }
-          if (copy_va[i])
-            page_pool_unref_page(page[i], 1);
-
+          napi_gro_receive(rq->cq.napi, skbcpy);
         } break;
         case XDP_TX: {
-          if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, &copy_xdp[i]))) {
-            page_pool_unref_page(page[i], 1);
+          if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, &copy_xdp[i])))
             goto xdp_clone_pass_abort_cpy;
-          }
-          __set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags); /* non-atomic */
+          /* The SQ completion owns the copy page from here on.
+           *
+           * Deliberately no MLX5E_RQ_FLAG_XDP_XMIT: that flag tells
+           * mlx5e_handle_rx_cqe() that the *RX* frag page went to the SQ,
+           * which is not true for a copy -- a copy has a page of its own.
+           * Setting it here made the RX side skip one release and leak the RX
+           * page.
+           */
+          own[i] = false;
         } break;
         case XDP_REDIRECT: {
-          /* When XDP enabled then page-refcnt==1 here */
-          err = xdp_do_redirect(rq->netdev, xdp, prog);
+          /* The copy, not the original: this used to redirect `xdp`, which
+           * sent the original a second time and left the copy page dangling.
+           */
+          err = xdp_do_redirect(rq->netdev, &copy_xdp[i], prog);
           if (unlikely(err))
             goto xdp_clone_pass_abort_cpy;
-          __set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags);
+          /* Owned by the redirect core now; XDP_REDIRECT is what drives
+           * xdp_do_flush(), XDP_XMIT would wrongly claim the RX page was
+           * handed off.
+           */
+          own[i] = false;
           __set_bit(MLX5E_RQ_FLAG_XDP_REDIRECT, rq->flags);
           rq->stats->xdp_redirect++;
         } break;
@@ -2025,10 +2072,33 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
         case XDP_ABORTED:
         xdp_clone_pass_abort_cpy:
           trace_xdp_exception(rq->netdev, prog, actcpy);
+          aborted = true;
           fallthrough;
         case XDP_DROP:
           rq->stats->xdp_drop++;
           break;
+        }
+
+        /* One release point for the copy page. XDP_PASS handed the stack a
+         * fresh skb holding a *copy* of the data, so its page is ours to give
+         * back too; the hand-off cases cleared own[i] above.
+         */
+        if (own[i]) {
+          page_pool_unref_page(page[i], 1);
+          own[i] = false;
+        }
+
+        if (aborted) {
+          /* The remaining copies were never processed: release them instead of
+           * leaking them, and stop -- carrying on would run the program over
+           * pages that have just been given back.
+           */
+          while (++i < num_copy)
+            if (own[i]) {
+              page_pool_unref_page(page[i], 1);
+              own[i] = false;
+            }
+          goto xdp_clone_pass_exit;
         }
       }
       {
@@ -2042,12 +2112,23 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
 
         skb_put_data(skb, data, cqe_bcnt);
 
-        if (metasize)
+        if (metasize) {
+          /* skb_put_data() copied the packet, not the headroom in front of it,
+           * so the metadata has to be copied over separately -- otherwise
+           * skb_metadata_set() hands the stack whatever was left in a freshly
+           * allocated skb head.
+           */
+          __builtin_memcpy(skb->data - metasize, mxbuf.xdp.data_meta,
+                           metasize);
           skb_metadata_set(skb, metasize);
+        }
 
-        /* queue up for recycling/reuse */
+        /* No frag_page->frags++ here: this skb holds a skb_put_data() *copy* of
+         * the packet, not a slice of the RX page, so no page_pool reference was
+         * handed off. Bumping frags made mlx5e_page_release_fragmented() drain
+         * one reference too few and leak the RX page, once per cloned packet.
+         */
         skb_mark_for_recycle(skb);
-        frag_page->frags++;
         if (skb) {
 
           mlx5e_complete_rx_cqe(rq, cqe, cqe_bcnt, skb);
@@ -2066,7 +2147,9 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
       return NULL;
     case XDP_CLONE_TX: {
 
-      mxbuf.xdp.data_meta = xdp->data;
+      /* data_meta stays where it is -- see the comment above the copy-count
+       * write. The original carries the count, not a TX descriptor.
+       */
       if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, xdp)))
         goto xdp_abort;
       __set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags); /* non-atomic */
@@ -2079,6 +2162,12 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
       struct page *page[MLX5E_MAX_XDP_CLONES];
       void *copy_va[MLX5E_MAX_XDP_CLONES];
       struct xdp_buff copy_xdp[MLX5E_MAX_XDP_CLONES];
+      /* Which copy pages we still hold the only reference to. Once a copy has
+       * gone to the XDP SQ or to xdp_do_redirect(), the completion path owns
+       * it, and releasing it again underflows the page_pool refcount
+       * (WARN_ON(ret < 0) in page_pool_unref_page()).
+       */
+      bool own[MLX5E_MAX_XDP_CLONES];
 
       // start_time = ktime_get();
 
@@ -2092,6 +2181,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
           rq->stats->xdp_drop++;
           goto xdp_clone_tx_exit;
         }
+        own[i] = true;
       }
 
       /* Loop 2: prefetch */
@@ -2131,6 +2221,8 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
 
       for (int i = 0; i < num_copy; i++) {
         int __num_copy = i + 1;
+        bool aborted = false;
+
         if (unlikely(
                 (size_t)((char *)xdp->data - (char *)xdp->data_hard_start) <
                 sizeof(__num_copy))) {
@@ -2142,7 +2234,10 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
                          sizeof(__num_copy));
         mlx5e_xdp_clone_req_reset();
         actcpy = bpf_prog_run_xdp(prog, &copy_xdp[i]);
-        copy_xdp[i].data_meta = copy_xdp[i].data;
+        /* data_meta is left where the program put it: it may hold a stamped
+         * A-XDP TX descriptor that mlx5e_xmit_xdp_buff() is about to consume.
+         * This is the path the inline-clone example takes.
+         */
         if (actcpy > 4) {
           goto xdp_clone_tx_abort_cpy;
         }
@@ -2162,40 +2257,55 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
           skb_reserve(skbcpy, rx_headroom);
           skb_put_data(skbcpy, copy_xdp[i].data, cqe_bcnt);
 
-          if (metasize)
+          if (metasize) {
+            /* skb_put_data() copied the packet, not the headroom in front of
+             * it, so the metadata has to be copied over separately --
+             * otherwise skb_metadata_set() hands the stack whatever was left
+             * in a freshly allocated skb head.
+             */
+            __builtin_memcpy(skbcpy->data - metasize,
+                             (char *)copy_xdp[i].data - metasize, metasize);
             skb_metadata_set(skbcpy, metasize);
+          }
 
           /* queue up for recycling/reuse */
           skb_mark_for_recycle(skbcpy);
-          if (skbcpy) {
 
-            mlx5e_complete_rx_cqe(rq, cqe, cqe_bcnt, skbcpy);
+          mlx5e_complete_rx_cqe(rq, cqe, cqe_bcnt, skbcpy);
 
-            if (mlx5e_cqe_regb_chain(cqe))
-              if (!mlx5e_tc_update_skb_nic(cqe, skbcpy)) {
-                dev_kfree_skb_any(skbcpy);
-                goto xdp_clone_tx_exit;
-              }
+          if (mlx5e_cqe_regb_chain(cqe))
+            if (!mlx5e_tc_update_skb_nic(cqe, skbcpy)) {
+              dev_kfree_skb_any(skbcpy);
+              aborted = true;
+              break;
+            }
 
-            napi_gro_receive(rq->cq.napi, skbcpy);
-          }
-          if (copy_va[i])
-            page_pool_unref_page(page[i], 1);
+          napi_gro_receive(rq->cq.napi, skbcpy);
         } break;
         case XDP_TX: {
-          // page_pool_ref_page(frag_page->page);
-          if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, &copy_xdp[i]))) {
-            page_pool_unref_page(page[i], 1);
+          if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, &copy_xdp[i])))
             goto xdp_clone_tx_abort_cpy;
-          }
-          __set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags); /* non-atomic */
+          /* The SQ completion owns the copy page from here on.
+           *
+           * Deliberately no MLX5E_RQ_FLAG_XDP_XMIT: that flag tells
+           * mlx5e_handle_rx_cqe() that the *RX* frag page went to the SQ,
+           * which is not true for a copy -- a copy has a page of its own. The
+           * original's own transmission above is what sets it, once.
+           */
+          own[i] = false;
         } break;
         case XDP_REDIRECT: {
-          /* When XDP enabled then page-refcnt==1 here */
-          err = xdp_do_redirect(rq->netdev, xdp, prog);
+          /* The copy, not the original: this used to redirect `xdp`, which
+           * sent the original a second time and left the copy page dangling.
+           */
+          err = xdp_do_redirect(rq->netdev, &copy_xdp[i], prog);
           if (unlikely(err))
             goto xdp_clone_tx_abort_cpy;
-          __set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags);
+          /* Owned by the redirect core now; XDP_REDIRECT is what drives
+           * xdp_do_flush(), XDP_XMIT would wrongly claim the RX page was
+           * handed off.
+           */
+          own[i] = false;
           __set_bit(MLX5E_RQ_FLAG_XDP_REDIRECT, rq->flags);
           rq->stats->xdp_redirect++;
         } break;
@@ -2205,15 +2315,38 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
         }
         case XDP_ABORTED:
         xdp_clone_tx_abort_cpy:
-          for (int i = 0; i < num_copy; i++) {
-            if (copy_va[i])
-              page_pool_unref_page(page[i], 1);
-          }
           trace_xdp_exception(rq->netdev, prog, actcpy);
+          aborted = true;
           fallthrough;
         case XDP_DROP:
           rq->stats->xdp_drop++;
           break;
+        }
+
+        /* One release point for the copy page. XDP_PASS handed the stack a
+         * fresh skb holding a *copy* of the data, so its page is ours to give
+         * back too; the hand-off cases cleared own[i] above.
+         *
+         * What used to be here instead was a loop over *all* num_copy pages on
+         * the abort path, which released the ones already handed to the SQ a
+         * second time and then carried on running the program over pages it
+         * had just given back.
+         */
+        if (own[i]) {
+          page_pool_unref_page(page[i], 1);
+          own[i] = false;
+        }
+
+        if (aborted) {
+          /* The remaining copies were never processed: release them instead of
+           * leaking them, and stop.
+           */
+          while (++i < num_copy)
+            if (own[i]) {
+              page_pool_unref_page(page[i], 1);
+              own[i] = false;
+            }
+          goto xdp_clone_tx_exit;
         }
       }
     xdp_clone_tx_exit:
