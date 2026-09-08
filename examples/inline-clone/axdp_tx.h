@@ -77,4 +77,17 @@ static __always_inline int axdp_stamp_tag(struct xdp_md *ctx, __u32 tag) {
   return axdp_stamp_tx(ctx, tag, 0);
 }
 
+/* The names the programs in the A-XDP tree use (mlx5/core/xdp/axdp.h), kept as
+ * aliases so that a program written against either header builds against this
+ * one unchanged. The wire format is the same, so only the spelling differs.
+ */
+static __always_inline int stamp_metadata_hdr(struct xdp_md *ctx, __u32 tag,
+                                              __u32 hdr_len) {
+  return axdp_stamp_tx(ctx, tag, hdr_len);
+}
+
+static __always_inline int stamp_metadata(struct xdp_md *ctx, int tag) {
+  return axdp_stamp_tx(ctx, (__u32)tag, 0);
+}
+
 #endif /* __AXDP_TX_H__ */

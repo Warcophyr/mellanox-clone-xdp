@@ -7,7 +7,7 @@
 #include "xdp_inline_clone.bpf.skel.h"
 
 int if_index;
-int n_clone = 4;
+int n_clone = 2;
 struct xdp_inline_clone_bpf *skel;
 
 void sig_handler(int sig) {
@@ -54,12 +54,11 @@ int main(int argc, char **argv) {
   if (argc == 3)
     n_clone = atoi(argv[2]);
 
-  /* The copy index goes into the low byte of each copy's destination MAC, so
-   * anything above 255 would make two copies indistinguishable on the wire.
-   * The driver caps the count at MLX5E_MAX_XDP_CLONES anyway.
+  /* MLX5E_MAX_XDP_CLONES in the driver. Above it the RX path clamps and warns;
+   * refuse here so that what is measured is what was asked for.
    */
-  if (n_clone < 1 || n_clone > 255) {
-    fprintf(stderr, "n clones must be between 1 and 255\n");
+  if (n_clone < 0 || n_clone > 64) {
+    fprintf(stderr, "n clones must be between 0 and 64\n");
     return 1;
   }
 

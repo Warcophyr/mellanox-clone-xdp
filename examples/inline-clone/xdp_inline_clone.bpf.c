@@ -1,145 +1,126 @@
-// do not change the order of the include
-#define BPF_NO_GLOBAL_DATA
 #include <linux/bpf.h>
-
-#include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
-#include <linux/if_ether.h>
-#include <linux/in.h>
-#include <linux/ip.h>
-#include <linux/udp.h>
 
 #include "axdp_tx.h"
 
-/* Value of the duplication action, defined here so that this example builds
- * against stock headers too.
- */
-#define ACT_CLONE_TX 6
-#define XDP_CLONE_TX(num_copy) (((int)(num_copy) << 5) | (int)ACT_CLONE_TX)
-
-#define UDP_PORT 8901
-
-/* Bytes of inline header each copy asks the NIC to put in front of it: the 12
- * bytes of an Ethernet destination + source MAC pair.
+/* Port of tx_metadata_flow.bpf.c from the A-XDP tree: clone a packet and give
+ * every copy an inline header of its own, pushed by the NIC.
  *
- * The metadata area has to hold the descriptor and the header, and
- * bpf_xdp_adjust_meta() only accepts a width that is a multiple of four, which
- * AXDP_TX_DESC_LEN + HDR_LEN is.
+ * Kept close to the original, which means it is a *test* program and not a
+ * useful one. It never looks at the packet, so it clones everything that
+ * arrives on the interface; and it pushes the header without dropping anything
+ * off the front, so the frames that leave are HDR_LEN bytes longer, with a
+ * synthetic prefix sitting in front of the Ethernet header. Point it at a test
+ * interface, not at one you need.
+ *
+ * Two things had to change from the original, and both are forced by this
+ * branch rather than chosen:
+ *
+ *   - How an original is told from a copy. There, the driver publishes a
+ *     24-byte RX metadata block before *every* run and the clone id is word 5
+ *     of it, so an original is the one whose word 5 reads 0. Here there is no
+ *     such block: the driver puts AXDP_CLONE_META_SIZE bytes in front of the
+ *     data of a copy and nothing at all in front of an original, so what
+ *     identifies an original is the metadata not being there.
+ *
+ *   - How much the metadata area has to grow. There it starts out 24 bytes
+ *     wide, which already holds the descriptor plus a 12-byte header, so
+ *     stamp_tx() widens it by zero. Here it starts at 4, so it widens by 20.
+ *
+ * Everything else is the original: no parsing, push rather than replace, the
+ * synthetic 'a' + i + clone_id header, the 0x0a0a0a0a tag.
  */
+
+#define __XDP_CLONE_TX 6
+#define XDP_CLONE_TX(num_copy) (((int)(num_copy) << 5) | (int)__XDP_CLONE_TX)
+
 #define HDR_LEN 12
 #define META_NEED (AXDP_TX_DESC_LEN + HDR_LEN)
 
-/* 1 = replace. bpf_xdp_adjust_head() drops the packet's own first HDR_LEN
- *     bytes, so the frame keeps its original length and the inline header
- *     takes the place of the original MAC pair: every copy leaves with a
- *     destination MAC of its own, and not one byte of the packet was copied or
- *     moved to make it happen.
- * 0 = push. The frame leaves HDR_LEN bytes longer, with the original MAC pair
- *     still sitting behind the new one. Handy to see the push on its own in a
- *     capture, but the result is not a well-formed Ethernet frame.
+/* flow_table_metadata tag, as in the original. Nothing on this branch installs
+ * TX flow rules to match on it, so it goes no further than
+ * eseg->flow_table_metadata and a WQE dump.
  */
-#define MODE 1
+#define TX_TAG 0x0a0a0a0a
 
-/* The flow_table_metadata tag stamped alongside the header, in network order.
- * Nothing on this branch installs TX flow rules to match on it, so for now it
- * only shows up in a WQE dump.
+/* The original hardcodes XDP_CLONE_TX(2); here the count comes from the loader,
+ * like in the other examples. */
+__u64 n_clone = 2;
+
+/* Clone id: 0 for an original, i for the i-th copy. Read it *before* any
+ * bpf_xdp_adjust_meta() -- the header written below lands on top of these very
+ * bytes.
  */
-#define TX_TAG 0x0a0a0a0au
-
-__u64 n_clone = 4;
-
-SEC("xdp")
-int xdp_inline_clone(struct xdp_md *ctx) {
-  void *data = (void *)(long)ctx->data;
-  void *data_end = (void *)(long)ctx->data_end;
+static __always_inline __u32 read_clone_id(struct xdp_md *ctx) {
   void *data_meta = (void *)(long)ctx->data_meta;
-  struct ethhdr *eth = data;
-  struct iphdr *iph;
-  struct udphdr *udph;
-  __u32 ip_hdr_len;
-  __u32 clone_id;
-  __u8 hdr[HDR_LEN];
-  void *meta;
+  void *data = (void *)(long)ctx->data;
 
-  if ((void *)(eth + 1) > data_end)
-    return XDP_PASS;
-
-  if (bpf_ntohs(eth->h_proto) != ETH_P_IP)
-    return XDP_PASS;
-
-  iph = (void *)(eth + 1);
-  if ((void *)(iph + 1) > data_end)
-    return XDP_PASS;
-
-  if (iph->protocol != IPPROTO_UDP)
-    return XDP_PASS;
-
-  ip_hdr_len = iph->ihl * 4;
-  udph = (void *)iph + ip_hdr_len;
-  if ((void *)(udph + 1) > data_end)
-    return XDP_PASS;
-
-  if (bpf_ntohs(udph->dest) != UDP_PORT)
-    return XDP_PASS;
-
-  /* The copy index sits in the four bytes in front of the data, and it is only
-   * there on a copy. The patched verifier wants exactly this comparison before
-   * a clone action anyway: it is what proves this run is looking at an
-   * original and not at one of its own copies -- see check_xdp_clone_retval().
-   */
+  /* No metadata in front of the data: this is the original. */
   if (data_meta + AXDP_CLONE_META_SIZE > data)
-    return XDP_CLONE_TX(n_clone);
+    return 0;
 
-  __builtin_memcpy(&clone_id, data_meta, sizeof(clone_id));
+  return *(__u32 *)data_meta;
+}
 
-  /* Build the header before touching the metadata area: it is assembled out of
-   * the packet's own MAC pair, with the copy index in the low byte of the
-   * destination address, so that each copy leaves for a destination of its
-   * own.
-   */
-  __builtin_memcpy(hdr, eth, HDR_LEN);
-  hdr[ETH_ALEN - 1] = (__u8)clone_id;
+/* Fill the inline header and stamp the descriptor, as stamp_tx() does in the
+ * original. Returns 0, or -1 if the request does not fit.
+ */
+static __always_inline int stamp_tx(struct xdp_md *ctx, __u32 clone_id) {
+  __u8 *data_meta;
+  __u8 *pkt;
+  void *data_end;
 
-  /* Widen the metadata area from the four bytes the driver published to
-   * descriptor + header. Whatever is to be read out of the driver's metadata
-   * has to be read before this: the header written below lands on top of it,
-   * and the offsets of the block are relative to data_meta.
+  /* Widen the metadata area from the four bytes the driver published for this
+   * copy to descriptor + header.
    */
   if (bpf_xdp_adjust_meta(ctx, -(int)(META_NEED - AXDP_CLONE_META_SIZE))) {
     bpf_printk("inline-clone: bpf_xdp_adjust_meta failed\n");
-    return XDP_DROP;
+    return -1;
   }
 
   /* Every pointer taken before that call is stale now. */
-  data = (void *)(long)ctx->data;
-  meta = (void *)(long)ctx->data_meta;
-  if (meta + META_NEED > data) {
-    bpf_printk("inline-clone: metadata area narrower than %d bytes\n",
-               META_NEED);
-    return XDP_DROP;
+  pkt = (void *)(long)ctx->data;
+  data_end = (void *)(long)ctx->data_end;
+  data_meta = (void *)(long)ctx->data_meta;
+
+  if ((void *)data_meta + META_NEED > (void *)pkt) {
+    bpf_printk("inline-clone: no meta space\n");
+    return -1;
+  }
+  if ((void *)(pkt + HDR_LEN) > data_end) {
+    bpf_printk("inline-clone: packet shorter than the header\n");
+    return -1;
   }
 
-  /* The header goes *after* the descriptor. Writing it at offset 0 would
-   * overwrite the descriptor itself.
+  /* The header goes *after* the descriptor. At offset 0 it would overwrite the
+   * descriptor itself.
    */
-  __builtin_memcpy(meta + AXDP_TX_DESC_LEN, hdr, HDR_LEN);
+#pragma unroll
+  for (int i = 0; i < HDR_LEN; i++)
+    data_meta[AXDP_TX_DESC_LEN + i] = 'a' + i + clone_id;
 
-  if (axdp_stamp_tx(ctx, TX_TAG, HDR_LEN))
-    return XDP_DROP;
+  return stamp_metadata_hdr(ctx, TX_TAG, HDR_LEN);
+}
 
-#if MODE
-  /* Replace: give up the packet's own MAC pair, the inline header takes its
-   * place. bpf_xdp_adjust_head() carries the metadata along, so the descriptor
-   * still ends up META_NEED bytes in front of the new data.
-   */
-  if (bpf_xdp_adjust_head(ctx, HDR_LEN)) {
-    bpf_printk("inline-clone: packet too short to replace %d bytes\n",
-               HDR_LEN);
-    return XDP_DROP;
-  }
+SEC("xdp")
+int xdp_inline_clone(struct xdp_md *ctx) {
+  __u32 clone_id = read_clone_id(ctx);
+
+#if DEBUG
+  bpf_printk("inline-clone: clone_id %u\n", clone_id);
 #endif
+
+  /* The original asks for the copies and is transmitted plainly: it cannot
+   * carry a descriptor, because the driver writes the copy count over these
+   * same bytes once this run returns.
+   */
+  if (clone_id == 0)
+    return XDP_CLONE_TX(n_clone);
+
+  if (stamp_tx(ctx, clone_id) < 0)
+    return XDP_DROP;
 
   return XDP_TX;
 }
 
-char LICENSE[] SEC("license") = "GPL";
+char _license[] SEC("license") = "GPL";
