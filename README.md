@@ -103,8 +103,40 @@ enum xdp_action {
 	XDP_DROP,
 	XDP_PASS,
 	XDP_TX,
-	XDP_REDIRECT, // still not fully support after XDP_CLONE_PASS or XDP_CLONE_TX udefine behaviour use at you on risk
+	XDP_REDIRECT,
 };
 ```
 
 using again XDP_CLONE_PASS or XDP_CLONE_TX are managed as XDP_DROP
+
+XDP_REDIRECT from a copy redirects that copy (it used to redirect the original
+packet a second time and leak the copy, see en_rx.c).
+
+
+## inline header (TX offload)
+
+A program returning XDP_TX can have the NIC put a header in front of the packet
+instead of making room for one in software. It writes the header into its own
+metadata area and stamps a three-word descriptor there; the driver hands the
+header to the hardware as the WQE inline header, and the NIC prepends it to the
+DMA'd packet. Not a single byte of the packet is copied or moved.
+
+```C
+#include "axdp_tx.h"
+
+/* header bytes go after the descriptor, at data_meta + AXDP_TX_DESC_LEN */
+axdp_stamp_tx(ctx, tag, hdr_len);   /* then return XDP_TX */
+```
+
+- header alone pushes it in front of the packet;
+- header plus `bpf_xdp_adjust_head(ctx, hdr_len)` replaces the first hdr_len
+  bytes instead, so the frame keeps its length;
+- `tag` lands in `eseg->flow_table_metadata`, which is what TX flow-table rules
+  match on in hardware;
+- at most 64 bytes (MLX5E_XDP_MAX_INLINE), and it needs `xdp_tx_mpwqe` off:
+  `sudo ethtool --set-priv-flags <ifname> xdp_tx_mpwqe off`.
+
+The ABI is described in `./mellanox-out-of-tree-clone/mlx5/core/en/xdp.h` and
+read back by `mlx5e_xdp_read_tx_desc()`. See `./examples/inline-clone` for a
+program that clones a packet and gives every copy a destination MAC of its own
+through the inline header.
