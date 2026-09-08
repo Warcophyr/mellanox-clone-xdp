@@ -136,7 +136,24 @@ axdp_stamp_tx(ctx, tag, hdr_len);   /* then return XDP_TX */
 - at most 64 bytes (MLX5E_XDP_MAX_INLINE), and it needs `xdp_tx_mpwqe` off:
   `sudo ethtool --set-priv-flags <ifname> xdp_tx_mpwqe off`.
 
+## clone without copying the packet
+
+Stamping the descriptor on the **original** of an `XDP_CLONE_TX(n)` batch means
+something more: it tells the driver the copies will differ only in what they
+write to `data_meta`, so it emits all n+1 frames out of that one page instead of
+allocating a page and copying the packet for each one. The program still runs
+per copy — that is what writes each header — but the page allocation and the
+320-byte memcpy go away.
+
+It works because the header is copied into the WQE before the next run comes
+round to overwrite the metadata, so only one header ever exists at a time and
+there is no ceiling on its size or on the copy count.
+
+The rule that comes with it: the program must touch nothing but the metadata,
+`bpf_xdp_adjust_head()` included. All the frames point at the same page and the
+DMA is asynchronous, so editing the packet on one copy corrupts the frames
+already queued for the others. Programs that rewrite the packet per copy simply
+do not stamp the original and keep the old path.
+
 The ABI is described in `./mellanox-out-of-tree-clone/mlx5/core/en/xdp.h` and
-read back by `mlx5e_xdp_read_tx_desc()`. See `./examples/inline-clone` for a
-program that clones a packet and gives every copy a destination MAC of its own
-through the inline header.
+read back by `mlx5e_xdp_read_tx_desc()`. See `./examples/inline-clone`.

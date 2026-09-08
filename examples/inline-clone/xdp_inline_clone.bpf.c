@@ -65,15 +65,19 @@ static __always_inline __u32 read_clone_id(struct xdp_md *ctx) {
 /* Fill the inline header and stamp the descriptor, as stamp_tx() does in the
  * original. Returns 0, or -1 if the request does not fit.
  */
-static __always_inline int stamp_tx(struct xdp_md *ctx, __u32 clone_id) {
+static __always_inline int stamp_tx(struct xdp_md *ctx, __u32 clone_id,
+                                    __u32 cur_meta) {
   __u8 *data_meta;
   __u8 *pkt;
   void *data_end;
 
-  /* Widen the metadata area from the four bytes the driver published for this
-   * copy to descriptor + header.
+  /* Widen the metadata area to descriptor + header. @cur_meta is how wide it is
+   * on entry: nothing on an original, AXDP_CLONE_META_SIZE on a copy. Constant
+   * at both call sites on purpose -- bpf_xdp_adjust_meta() with a variable
+   * delta would make the patched verifier treat the metadata as unknown, and
+   * refuse the clone action below.
    */
-  if (bpf_xdp_adjust_meta(ctx, -(int)(META_NEED - AXDP_CLONE_META_SIZE))) {
+  if (bpf_xdp_adjust_meta(ctx, -(int)(META_NEED - cur_meta))) {
     bpf_printk("inline-clone: bpf_xdp_adjust_meta failed\n");
     return -1;
   }
@@ -110,14 +114,27 @@ int xdp_inline_clone(struct xdp_md *ctx) {
   bpf_printk("inline-clone: clone_id %u\n", clone_id);
 #endif
 
-  /* The original asks for the copies and is transmitted plainly: it cannot
-   * carry a descriptor, because the driver writes the copy count over these
-   * same bytes once this run returns.
+  /* Stamping the original is what asks the driver for the shared-page path: it
+   * says "my copies differ only in what they write to data_meta", so the driver
+   * emits them all out of this one page -- no page allocation and no memcpy per
+   * copy, and no ceiling on the header size or the copy count. Leave the stamp
+   * out and the driver falls back to giving every copy a page of its own, which
+   * is what a program that rewrites the packet per copy needs.
+   *
+   * The bargain: from here on this program must touch nothing but the metadata.
+   * Every emission points at the same page and the DMA is asynchronous, so
+   * editing the packet on one copy would change the frames already queued for
+   * the others. bpf_xdp_adjust_head() counts as editing the packet -- its
+   * memmove of the metadata lands on the first bytes of it -- so this is a push
+   * and cannot become a replace.
    */
-  if (clone_id == 0)
+  if (clone_id == 0) {
+    if (stamp_tx(ctx, clone_id, 0) < 0)
+      return XDP_DROP;
     return XDP_CLONE_TX(n_clone);
+  }
 
-  if (stamp_tx(ctx, clone_id) < 0)
+  if (stamp_tx(ctx, clone_id, AXDP_CLONE_META_SIZE) < 0)
     return XDP_DROP;
 
   return XDP_TX;

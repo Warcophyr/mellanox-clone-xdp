@@ -80,6 +80,23 @@
 #define AXDP_TX_DESC_WORDS 3
 #define AXDP_TX_DESC_LEN   (AXDP_TX_DESC_WORDS * sizeof(u32))
 
+/* Is there a stamped descriptor in front of @xdp's data?
+ *
+ * A peek, not a read: mlx5e_xdp_read_tx_desc() consumes the magic, this leaves
+ * it alone. Used on the original of a clone batch to find out, before anything
+ * is allocated, whether the program is asking for copies that differ only in
+ * their metadata -- see the XDP_CLONE_TX case in mlx5e_skb_from_cqe_linear().
+ */
+static inline bool mlx5e_axdp_desc_present(const struct xdp_buff *xdp)
+{
+	long meta_len = (char *)xdp->data - (char *)xdp->data_meta;
+
+	if (meta_len < (long)AXDP_TX_DESC_LEN)
+		return false;
+
+	return ((const u32 *)xdp->data_meta)[2] == AXDP_TX_MAGIC;
+}
+
 #define MLX5E_XDP_INLINE_WQE_MAX_DS_CNT 16
 #define MLX5E_XDP_INLINE_WQE_SZ_THRSD \
 	(MLX5E_XDP_INLINE_WQE_MAX_DS_CNT * MLX5_SEND_WQE_DS - \

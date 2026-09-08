@@ -264,7 +264,15 @@ static inline u32 mlx5e_decompress_cqes_start(struct mlx5e_rq *rq,
   return mlx5e_decompress_cqes_cont(rq, wq, 1, budget_rem);
 }
 
-#define MLX5E_PAGECNT_BIAS_MAX (PAGE_SIZE / 64)
+/* Initial page_pool reference count of an RX page; the release drains
+ * BIAS_MAX - frags, so frags counts the references handed to someone else.
+ *
+ * The shared-page clone path (XDP_CLONE_TX with a descriptor stamped on the
+ * original) hands one reference to the XDP SQ per emission, up to
+ * MLX5E_MAX_XDP_CLONES + 1 of them out of a single page, so this has to stay
+ * comfortably above that -- it used to be PAGE_SIZE / 64, i.e. exactly 64.
+ */
+#define MLX5E_PAGECNT_BIAS_MAX (PAGE_SIZE / 32)
 
 static int mlx5e_page_alloc_fragmented(struct mlx5e_rq *rq,
                                        struct mlx5e_frag_page *frag_page) {
@@ -1784,6 +1792,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
     u32 act;
     int err;
     int num_copy = 0;
+    bool axdp_shared_clone;
     cqe_bcnt = mxbuf.xdp.data_end - mxbuf.xdp.data;
 
     /* Original packets must start with no metadata visible to BPF. */
@@ -1813,7 +1822,15 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
       act = __xdp_clone;
     }
 
-    if (act == XDP_CLONE_PASS || act == XDP_CLONE_TX) {
+    /* Did the program stamp a TX descriptor on the *original*? Then it is
+     * telling us its copies will differ only in their metadata, and they can
+     * all be emitted out of this one page -- no allocation, no memcpy. Peeked
+     * here, before the copy count below can move data_meta or write over it,
+     * and before the original's own transmission consumes the magic.
+     */
+    axdp_shared_clone = act == XDP_CLONE_TX && mlx5e_axdp_desc_present(xdp);
+
+    if ((act == XDP_CLONE_PASS || act == XDP_CLONE_TX) && !axdp_shared_clone) {
       if (unlikely((size_t)((char *)xdp->data - (char *)xdp->data_hard_start) <
                    sizeof(num_copy))) {
         act = XDP_ABORTED;
@@ -1821,9 +1838,9 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
         /* The copy count goes in the four bytes in front of the data, which is
          * where a program that wants a TX offload for the *original* would
          * have stamped its A-XDP descriptor (en/xdp.h). Writing here after the
-         * run therefore takes the original's descriptor away: the original of
-         * a clone batch is transmitted plainly, and a program stamps on the
-         * copies, each of which gets its own run below.
+         * run therefore takes the original's descriptor away -- which is
+         * exactly why a program that wants the shared-page path above stamps,
+         * and why this is skipped when it did.
          */
         mxbuf.xdp.data_meta = xdp->data - sizeof(num_copy);
         __builtin_memcpy(mxbuf.xdp.data_meta, &num_copy, sizeof(num_copy));
@@ -2147,13 +2164,78 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
       return NULL;
     case XDP_CLONE_TX: {
 
-      /* data_meta stays where it is -- see the comment above the copy-count
-       * write. The original carries the count, not a TX descriptor.
+      /* data_meta stays where it is: it holds either the copy count or, in the
+       * shared-page case below, the descriptor the original stamped -- which
+       * this transmission consumes, so the original gets its own header.
        */
       if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, xdp)))
         goto xdp_abort;
       __set_bit(MLX5E_RQ_FLAG_XDP_XMIT, rq->flags); /* non-atomic */
       u32 actcpy;
+
+      if (axdp_shared_clone) {
+        /* The program stamped the original, so its copies differ only in what
+         * they write to data_meta: no copy of the packet is needed at all.
+         *
+         * Every emission runs the program again over *this* page and hands
+         * that same page to the SQ. It works because the inline header is
+         * copied into the WQE by mlx5e_xmit_xdp_frame() before the next run
+         * comes round to overwrite the metadata -- one metadata area, reused,
+         * with each header already safe inside its own WQE. Which is also why
+         * there is no ceiling here on the header size or the copy count: only
+         * one header exists at a time.
+         *
+         * The bargain is that the program must touch nothing but the metadata.
+         * All these WQEs point at one page and the DMA is asynchronous, so a
+         * program that edits the packet on copy 2 changes copy 1's frame after
+         * it was queued. Nothing in the kernel is at risk -- the page and the
+         * references are ours -- but the frames are the program's own problem.
+         * That includes bpf_xdp_adjust_head(), whose memmove of the metadata
+         * writes over the first bytes of the packet: this path is a push, not a
+         * replace.
+         */
+        struct mlx5e_xdp_buff copy;
+
+        BUILD_BUG_ON(MLX5E_MAX_XDP_CLONES + 1 > MLX5E_PAGECNT_BIAS_MAX);
+
+        /* One reference per emission. The flag above already accounts for the
+         * original's, mlx5e_handle_rx_cqe() turning it into a single frags++.
+         */
+        frag_page->frags += num_copy;
+
+        for (int i = 0; i < num_copy; i++) {
+          int __num_copy = i + 1;
+
+          /* The struct, not the data: the pointers start over from the
+           * original at every emission, the bytes never move.
+           */
+          copy = mxbuf;
+          copy.xdp.data_meta = copy.xdp.data - sizeof(__num_copy);
+          __builtin_memcpy(copy.xdp.data_meta, &__num_copy,
+                           sizeof(__num_copy));
+          mlx5e_xdp_clone_req_reset();
+          actcpy = bpf_prog_run_xdp(prog, &copy.xdp);
+
+          if (unlikely(actcpy != XDP_TX)) {
+            /* Only XDP_TX makes sense here: there is no separate buffer to
+             * hand to the stack or to redirect, and a nested clone is not a
+             * thing. Anything else drops this emission alone.
+             */
+            if (actcpy != XDP_DROP)
+              trace_xdp_exception(rq->netdev, prog, actcpy);
+            rq->stats->xdp_drop++;
+            frag_page->frags--;
+            continue;
+          }
+
+          if (unlikely(!mlx5e_xmit_xdp_buff(rq->xdpsq, rq, &copy.xdp))) {
+            rq->stats->xdp_drop++;
+            frag_page->frags--;
+            continue;
+          }
+        }
+        return NULL;
+      }
       rx_headroom = mxbuf.xdp.data - mxbuf.xdp.data_hard_start;
       metasize = mxbuf.xdp.data - mxbuf.xdp.data_meta;
       cqe_bcnt = mxbuf.xdp.data_end - mxbuf.xdp.data;

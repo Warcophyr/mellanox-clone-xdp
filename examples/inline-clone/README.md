@@ -23,20 +23,40 @@ Point it at a test interface, look at the result in a capture, and move on.
 
 ## What happens to a packet
 
-With `n_clone = 2`, one incoming packet becomes three frames:
+With `n_clone = 2`, one incoming packet becomes three frames, each with a
+header of its own:
 
 ```
-originale  clone_id 0  → XDP_CLONE_TX(2), no stamp  → transmitted plainly
-copia 1    clone_id 1  → 12-byte header 'b','c','d',…  → XDP_TX
-copia 2    clone_id 2  → 12-byte header 'c','d','e',…  → XDP_TX
+originale  clone_id 0  → header 'a','b','c',…  → XDP_CLONE_TX(2)
+copia 1    clone_id 1  → header 'b','c','d',…  → XDP_TX
+copia 2    clone_id 2  → header 'c','d','e',…  → XDP_TX
 ```
 
-One plain frame and two with headers, in the same batch, on the same SQ — the
-inline and non-inline TX paths coexisting per WQE.
+## No page per copy
 
-The original cannot carry a descriptor: the driver writes the copy count over
-those same bytes once the original's run returns. That is why the header only
-ever rides on the copies, and it is what the original program relies on too.
+Stamping the descriptor on the **original** is what asks the driver for the
+shared-page path: it says *my copies differ only in what they write to
+data_meta*. The driver then emits all three frames out of that one page — no
+page allocation and no 320-byte memcpy per copy.
+
+It works because the header is copied into the WQE by
+`mlx5e_xmit_xdp_frame()` before the next run comes round to overwrite the
+metadata: one metadata area, reused, with each header already safe inside its
+own WQE. Which is also why there is no ceiling here on the header size or the
+copy count — only one header exists at a time.
+
+The bargain is that the program must touch **nothing but the metadata**. Every
+emission points at the same page and the DMA is asynchronous, so editing the
+packet on one copy would change the frames already queued for the others.
+Nothing in the kernel is at risk — the page and the references belong to the
+driver — but the frames would be garbage. `bpf_xdp_adjust_head()` counts as
+editing the packet: its memmove of the metadata lands on the packet's first
+bytes. That is why this program pushes and cannot replace.
+
+Leave the stamp off the original and the driver falls back to giving every copy
+a page and a byte copy of the packet, which is what a program that rewrites the
+packet per copy needs — `../clone-tx` and `../clone-kfunc` are that shape, and
+they keep the old path untouched.
 
 ## The two things that changed from the original
 
@@ -95,8 +115,12 @@ it will drown the buffer, which is another reason this is a bench-top program.
 - the tag in word 0 is inert here — nothing on this branch installs TX
   flow-table rules to match on it. It reaches the hardware and shows up in a
   WQE dump, no more;
-- one page and one program run per copy: the inline header replaces the
-  *header write*, not the clone's page allocation and 320-byte memcpy.
+- one program run per copy stays: it is what writes that copy's header. Only
+  the page and the memcpy go away;
+- at most `MLX5E_MAX_XDP_CLONES` (64) copies, which is also why
+  `MLX5E_PAGECNT_BIAS_MAX` was raised from `PAGE_SIZE / 64` to `PAGE_SIZE / 32`
+  — the shared page hands one reference to the SQ per emission, 65 of them at
+  full fanout.
 
 ## If you want numbers instead of a demonstration
 
