@@ -49,52 +49,54 @@
  */
 #define AXDP_CLONE_META_SIZE 4
 
-/* Stamp the TX descriptor. @tag goes to eseg->flow_table_metadata; @hdr_len
- * bytes of inline header must already sit at data_meta + AXDP_TX_DESC_LEN, so
- * the metadata area has to be at least AXDP_TX_DESC_LEN + @hdr_len bytes wide
- * (bpf_xdp_adjust_meta()).
+/* @tag goes to eseg->flow_table_metadata; @hdr_len bytes of inline header must
+ * already sit at data_meta + AXDP_TX_DESC_LEN, so the metadata area has to be
+ * at least AXDP_TX_DESC_LEN + @hdr_len bytes wide (bpf_xdp_adjust_meta()).
  *
- * Stamping is the only thing that makes the driver apply a TX offload: an
- * unstamped buffer is simply transmitted as it is. Returns 0, or -1 if the
- * request does not fit, in which case nothing is written.
- *
- * The NIC *prepends* the inline header to the DMA'd packet, so on its own this
- * pushes a header in front of the packet without copying or moving a single
- * byte of it. Call bpf_xdp_adjust_head(ctx, @hdr_len) afterwards to turn the
- * push into a replace: the first @hdr_len bytes are then left out of the DMA
- * and the frame keeps its original length. bpf_xdp_adjust_head() carries the
- * metadata along with it, so the descriptor stays where the driver expects it.
+ * bpf_xdp_adjust_head(ctx, @hdr_len) is the other way to get a replace, and the
+ * right one where the program owns the packet; AXDP_TX_REPLACE is for where it
+ * does not, such as the shared-page clone path.
  */
-static __always_inline int axdp_stamp_tx(struct xdp_md *ctx, __u32 tag,
-                                         __u32 hdr_len) {
+/* Stamp the descriptor. @hdr_len bytes of inline header must already sit at
+ * data_meta + AXDP_TX_DESC_LEN. Returns 0, or -1 if it does not fit.
+ *
+ * A stamp is the only thing that makes the driver apply a TX offload; an
+ * unstamped buffer is transmitted as it is.
+ *
+ * One bounds check and one place that reads data_meta, on purpose: a helper
+ * that re-read it to set a flag afterwards would hand the verifier a pointer
+ * with no proven range.
+ */
+static __always_inline int __axdp_stamp(struct xdp_md *ctx, __u32 tag,
+                                        __u32 hdr_len, __u32 flags) {
   __u32 *desc = (void *)(long)ctx->data_meta;
   void *data = (void *)(long)ctx->data;
 
-  if (hdr_len > AXDP_TX_MAX_INLINE) {
-    bpf_printk("axdp: inline header of %u bytes is over the cap\n", hdr_len);
+  if (hdr_len > AXDP_TX_MAX_INLINE)
     return -1;
-  }
-  if ((void *)desc + AXDP_TX_DESC_LEN + hdr_len > data) {
-    bpf_printk("axdp: metadata area too narrow for descriptor + header\n");
+  if ((void *)desc + AXDP_TX_DESC_LEN + hdr_len > data)
     return -1;
-  }
 
   desc[0] = tag;
-  desc[1] = hdr_len;
+  desc[1] = hdr_len | flags;
   desc[2] = AXDP_TX_MAGIC;
   return 0;
 }
 
-/* Replace rather than push: the header stands in for the packet's first
- * @hdr_len bytes. Same arguments as axdp_stamp_tx() otherwise.
+/* Push: the NIC puts the header in front of the packet, which stays where it
+ * is, and the frame comes out @hdr_len bytes longer.
+ */
+static __always_inline int axdp_stamp_tx(struct xdp_md *ctx, __u32 tag,
+                                         __u32 hdr_len) {
+  return __axdp_stamp(ctx, tag, hdr_len, 0);
+}
+
+/* Replace: the header stands in for the packet's first @hdr_len bytes, which
+ * the driver leaves out of the DMA, so the frame keeps its length.
  */
 static __always_inline int axdp_stamp_tx_replace(struct xdp_md *ctx, __u32 tag,
                                                  __u32 hdr_len) {
-  if (axdp_stamp_tx(ctx, tag, hdr_len))
-    return -1;
-
-  ((__u32 *)(long)ctx->data_meta)[1] |= AXDP_TX_REPLACE;
-  return 0;
+  return __axdp_stamp(ctx, tag, hdr_len, AXDP_TX_REPLACE);
 }
 
 /* Tag only, no inline header. */
