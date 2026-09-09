@@ -812,9 +812,22 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
      * come back around, so write all of them on every packet: left to the
      * prefill, the next packet to land here would inherit the previous one's
      * header length and tag.
+     *
+     * The prefill also left every field this branch does not write as zero,
+     * and without an inline header nothing ever disturbed them: a WQE was one
+     * WQEBB, so it wrote only inside its own slot. An inline header of more
+     * than 34 bytes makes the WQE two WQEBBs, and its data segment then lands
+     * exactly on top of the next slot's cseg and eseg -- so once the ring has
+     * come round, that slot's swp_* offsets, cs_flags, swp_flags and mss read
+     * back as the low bytes of a DMA address instead of zero, and the NIC
+     * faults the WQE (requester error) rather than sending it. Zero them here
+     * the way the multibuf branch above always has; that branch is immune for
+     * the same reason, having always had multi-WQEBB WQEs to cope with.
      */
+    memset(&cseg->trailer, 0, sizeof(cseg->trailer));
+    memset(eseg, 0, sizeof(*eseg) - sizeof(eseg->trailer));
+
     cseg->qpn_ds = cpu_to_be32((sq->sqn << 8) | ds_cnt);
-    cseg->fm_ce_se = 0;
     eseg->flow_table_metadata = (__force __be32)axdp_tag;
     eseg->inline_hdr.sz = cpu_to_be16(total_inline);
     sq->db.wqe_info[pi] = (struct mlx5e_xdp_wqe_info){
