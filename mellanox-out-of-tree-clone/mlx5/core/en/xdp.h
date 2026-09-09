@@ -80,6 +80,23 @@
 #define AXDP_TX_DESC_WORDS 3
 #define AXDP_TX_DESC_LEN   (AXDP_TX_DESC_WORDS * sizeof(u32))
 
+/* Word 1 carries the header length and, in its top bit, what to do with it.
+ *
+ * Without AXDP_TX_REPLACE the NIC simply prepends the header: a push, and the
+ * frame comes out inline_hdr_size bytes longer. With it, the driver also
+ * advances the packet's DMA by inline_hdr_size, so the header stands in for the
+ * packet's own first bytes and the frame keeps its length.
+ *
+ * A program can get the same effect on its own with bpf_xdp_adjust_head(), but
+ * only where it is allowed to touch the packet. It is not on the shared-page
+ * clone path -- adjust_head() memmoves the metadata, and that write lands on
+ * the first bytes of a packet the other emissions are still queued against.
+ * Hence the flag: it puts the shortening on the driver's side of the fence,
+ * where it is one addition to a dseg and touches nothing.
+ */
+#define AXDP_TX_REPLACE    0x80000000u
+#define AXDP_TX_SIZE_MASK  0x0000ffffu
+
 /* Is there a stamped descriptor in front of @xdp's data?
  *
  * A peek, not a read: mlx5e_xdp_read_tx_desc() consumes the magic, this leaves

@@ -30,6 +30,19 @@
 #define AXDP_TX_DESC_LEN 12
 #define AXDP_TX_MAX_INLINE 64
 
+/* Top bit of word 1, alongside the length: the header *replaces* the packet's
+ * first hdr_len bytes instead of being pushed in front of them. The driver
+ * leaves those bytes out of the DMA, so the frame keeps its length and nothing
+ * in the packet has to move.
+ *
+ * bpf_xdp_adjust_head(ctx, hdr_len) does the same thing from here, and is the
+ * right tool where the program owns the packet. It is not allowed on the
+ * shared-page clone path -- its memmove of the metadata writes over the first
+ * bytes of a packet the other emissions are still queued against -- and this
+ * flag is how a program asks for a replace there.
+ */
+#define AXDP_TX_REPLACE 0x80000000u
+
 /* Bytes of metadata the driver puts in front of a *copy* of a packet, holding
  * the 1-based copy index. Same value as XDP_CLONE_META_SIZE in the patched
  * uapi headers, repeated here so that this builds against stock ones too.
@@ -69,6 +82,18 @@ static __always_inline int axdp_stamp_tx(struct xdp_md *ctx, __u32 tag,
   desc[0] = tag;
   desc[1] = hdr_len;
   desc[2] = AXDP_TX_MAGIC;
+  return 0;
+}
+
+/* Replace rather than push: the header stands in for the packet's first
+ * @hdr_len bytes. Same arguments as axdp_stamp_tx() otherwise.
+ */
+static __always_inline int axdp_stamp_tx_replace(struct xdp_md *ctx, __u32 tag,
+                                                 __u32 hdr_len) {
+  if (axdp_stamp_tx(ctx, tag, hdr_len))
+    return -1;
+
+  ((__u32 *)(long)ctx->data_meta)[1] |= AXDP_TX_REPLACE;
   return 0;
 }
 

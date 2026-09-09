@@ -568,11 +568,12 @@ INDIRECT_CALLABLE_SCOPE int mlx5e_xmit_xdp_frame_check(struct mlx5e_xdpsq *sq) {
  */
 static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
                                    struct mlx5e_xmit_data *xdptxd, u32 *tag,
-                                   u16 *inline_hdr_size) {
+                                   u16 *inline_hdr_size, bool *replace) {
   u32 *desc, size, room;
 
   *tag = 0;
   *inline_hdr_size = 0;
+  *replace = false;
 
   if (xdptxd->meta_len < AXDP_TX_DESC_LEN)
     return;
@@ -587,7 +588,7 @@ static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
   desc[2] = 0;
 
   room = xdptxd->meta_len - (u32)AXDP_TX_DESC_LEN;
-  size = desc[1];
+  size = desc[1] & AXDP_TX_SIZE_MASK;
   /* Bounded by the hard cap and by the meta bytes actually present. Not by
    * xdptxd->len: the NIC *prepends* the inline header to the DMA'd bytes, so
    * the packet length says nothing about how long the header may be -- a
@@ -617,6 +618,7 @@ static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
 
   *tag = desc[0];
   *inline_hdr_size = (u16)size;
+  *replace = size && (desc[1] & AXDP_TX_REPLACE);
 }
 
 INDIRECT_CALLABLE_SCOPE bool
@@ -651,13 +653,28 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
    * a program header unless min_inline_mode is NONE.
    */
   u16 total_inline, inline_ds;
+  bool axdp_replace;
 
   struct mlx5e_xdpsq_stats *stats = sq->stats;
 
-  mlx5e_xdp_read_tx_desc(sq, xdptxd, &axdp_tag, &axdp_hdr_sz);
+  mlx5e_xdp_read_tx_desc(sq, xdptxd, &axdp_tag, &axdp_hdr_sz, &axdp_replace);
   axdp_hdr = axdp_hdr_sz
                  ? (const u8 *)xdptxd->data - xdptxd->meta_len + AXDP_TX_DESC_LEN
                  : NULL;
+
+  if (axdp_replace) {
+    /* The header stands in for the packet's first axdp_hdr_sz bytes: leave
+     * them out of the DMA and the frame keeps its length. Done here rather
+     * than by the program so that it works where the program may not touch
+     * the packet -- see AXDP_TX_REPLACE in en/xdp.h.
+     */
+    if (unlikely(dma_len < axdp_hdr_sz)) {
+      stats->err++;
+      return false;
+    }
+    dma_addr += axdp_hdr_sz;
+    dma_len -= axdp_hdr_sz;
+  }
 
   inline_ok = sq->min_inline_mode == MLX5_INLINE_MODE_NONE ||
               dma_len >= MLX5E_XDP_MIN_INLINE;
