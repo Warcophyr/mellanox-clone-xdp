@@ -174,6 +174,14 @@ COMPILEDB = $(which compiledb)
 ETH ?= enp52s0f1np1 #loop back interface change of what interface you need
 IP ?= 192.168.101.1
 
+# The XDP SQ is sized from the same log_sq_size as the normal TX ring
+# (mlx5e_build_xdpsq_param), so this is what bounds a clone fan-out: one RX
+# poll can post dev_weight * (copies + 1) frames, and each frame takes one
+# WQEBB -- two if the program asks for an inline header over 18 bytes. At the
+# driver default of 1024 that runs out at 16 copies, or 8 with an inline
+# header, and the copies past it are dropped as rx_xdp_tx_full.
+TX_RING ?= 8192
+
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
 all:
@@ -198,6 +206,7 @@ reload:
 	-sudo insmod mlx5_core.ko
 	-sudo ip addr add dev ${ETH} ${IP}/24
 	-sudo ip link set ${ETH} up
+	-sudo ethtool -G ${ETH} tx ${TX_RING}
 	-sudo ethtool --set-priv-flags ${ETH} rx_striding_rq off
 	-sudo ip link set ${ETH} promisc on
 	-sudo ethtool --set-rxfh-indir ${ETH} equal 1
