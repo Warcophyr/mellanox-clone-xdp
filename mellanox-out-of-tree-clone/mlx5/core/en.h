@@ -119,7 +119,14 @@ struct page_pool;
 
 #define MLX5E_PARAMS_MINIMUM_LOG_SQ_SIZE                0x6
 #define MLX5E_PARAMS_DEFAULT_LOG_SQ_SIZE                0xa
-#define MLX5E_PARAMS_MAXIMUM_LOG_SQ_SIZE                0xd
+/* Raised from 0xd (8192). It is a driver ceiling, not a hardware one: the
+ * limit that matters is MLX5_CAP_GEN(mdev, log_max_qp_sz), and the SQ and its
+ * CQ are sized together from params->log_sq_size. The XDP SQ shares this
+ * value (mlx5e_build_xdpsq_param), and a clone fan-out needs room for
+ * copies+1 frames per received packet -- two WQEBBs each when the program
+ * asks for an inline header -- posted before a single completion is reaped.
+ */
+#define MLX5E_PARAMS_MAXIMUM_LOG_SQ_SIZE                0xf
 
 #define MLX5E_PARAMS_MINIMUM_LOG_RQ_SIZE (1 + MLX5E_LOG_MAX_RX_WQE_BULK)
 #define MLX5E_PARAMS_DEFAULT_LOG_RQ_SIZE                0xa

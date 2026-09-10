@@ -180,7 +180,14 @@ IP ?= 192.168.101.1
 # WQEBB -- two if the program asks for an inline header over 18 bytes. At the
 # driver default of 1024 that runs out at 16 copies, or 8 with an inline
 # header, and the copies past it are dropped as rx_xdp_tx_full.
-TX_RING ?= 8192
+#
+# Measured with the inline broker fanning out to one RX queue, at 50-100k
+# publishes/s: 8192 drops copies from ~31 copies up (2% loss at 64, with the
+# fan-out itself coming out short), 16384 brings that to zero at 32 and near
+# zero at 64, 32768 to zero at both. It costs ring memory -- the TX CQ is sized
+# from the same log_sq_size, so ~8 MB per channel at 32768 against ~2 MB at
+# 8192 -- so lower it if that matters more than the tail of the fan-out.
+TX_RING ?= 32768
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
