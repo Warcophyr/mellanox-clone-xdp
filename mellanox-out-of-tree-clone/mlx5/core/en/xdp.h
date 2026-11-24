@@ -97,6 +97,55 @@
 #define AXDP_TX_REPLACE    0x80000000u
 #define AXDP_TX_SIZE_MASK  0x0000ffffu
 
+/* Second flag in word 1: hand the header to the NIC through a *gather* entry
+ * instead of inlining it into the WQE.
+ *
+ * The header is copied out of the metadata into a slot of the SQ's own header
+ * ring (below), and the WQE gets one extra data segment pointing at that slot,
+ * in front of the one pointing at the packet. The NIC then reads header and
+ * packet as two pieces of one frame. Push and replace work exactly as they do
+ * inline -- AXDP_TX_REPLACE still just advances the packet's dseg.
+ *
+ * Why the slot and not the metadata itself: on the shared-page clone path the
+ * program runs again over the same page for the next emission and overwrites
+ * data_meta, while the NIC reads a gather entry whenever it gets to the WQE.
+ * The inline path is safe because the header is inside the WQE before the next
+ * run; the gather path is safe because it is inside the slot before the next
+ * run, and the slot belongs to the WQE until that WQE completes.
+ *
+ * What it buys over inline: headers up to MLX5E_XDP_MAX_GATHER instead of
+ * MLX5E_XDP_MAX_INLINE, and a WQE that stays one WQEBB whatever the header
+ * length (cseg + eseg + two dsegs = 4 DS = 64 bytes), where an inline header
+ * of more than 18 bytes (2 in the eseg + 16 in one DS) makes it two. What it
+ * costs: the same one memcpy per frame (into the slot instead of the WQE) and
+ * one more PCIe read per frame for the slot. Whether it pays is for the
+ * benchmarks to say, not this comment.
+ */
+#define AXDP_TX_GATHER     0x40000000u
+
+/* The gather header ring: one MLX5E_XDP_GATHER_SLOT_SZ slot per WQEBB of the
+ * SQ, so slot i belongs to whichever WQE starts at ring index i and is free
+ * again exactly when that WQE has completed -- no bookkeeping of its own.
+ * Allocated in pages (not one big DMA buffer, which at 32768 entries would be
+ * 4 MiB of contiguous memory), each page mapped once at SQ open, DMA_TO_DEVICE.
+ *
+ * Only the SQ that carries XDP_TX for its RQ (c->rq_xdpsq) has one; the
+ * descriptor never reaches the redirect or XSK SQs (xmit_data.meta_len is 0
+ * there), and an SQ without a ring refuses AXDP_TX_GATHER.
+ */
+#define MLX5E_XDP_GATHER_SLOT_SZ   128
+#define MLX5E_XDP_GATHER_SLOTS_PER_PAGE (PAGE_SIZE / MLX5E_XDP_GATHER_SLOT_SZ)
+/* Largest header accepted with AXDP_TX_GATHER: one slot. Keep in sync with
+ * AXDP_TX_MAX_GATHER in axdp_tx.h.
+ */
+#define MLX5E_XDP_MAX_GATHER       MLX5E_XDP_GATHER_SLOT_SZ
+
+struct mlx5e_xdp_hdr_chunk {
+	struct page *page;
+	void        *va;	/* page_address(page), kept to skip it per frame */
+	dma_addr_t   dma;
+};
+
 /* Is there a stamped descriptor in front of @xdp's data?
  *
  * A peek, not a read: mlx5e_xdp_read_tx_desc() consumes the magic, this leaves

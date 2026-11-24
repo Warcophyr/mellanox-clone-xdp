@@ -568,12 +568,15 @@ INDIRECT_CALLABLE_SCOPE int mlx5e_xmit_xdp_frame_check(struct mlx5e_xdpsq *sq) {
  */
 static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
                                    struct mlx5e_xmit_data *xdptxd, u32 *tag,
-                                   u16 *inline_hdr_size, bool *replace) {
-  u32 *desc, size, room;
+                                   u16 *inline_hdr_size, bool *replace,
+                                   bool *gather) {
+  u32 *desc, size, room, max;
+  bool want_gather;
 
   *tag = 0;
   *inline_hdr_size = 0;
   *replace = false;
+  *gather = false;
 
   if (xdptxd->meta_len < AXDP_TX_DESC_LEN)
     return;
@@ -589,6 +592,21 @@ static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
 
   room = xdptxd->meta_len - (u32)AXDP_TX_DESC_LEN;
   size = desc[1] & AXDP_TX_SIZE_MASK;
+  want_gather = size && (desc[1] & AXDP_TX_GATHER);
+
+  /* A gather header goes into a slot of the SQ's header ring, so it is
+   * bounded by the slot, not by what fits in a WQE. An SQ without a ring
+   * (en_main.c only builds one for c->rq_xdpsq) cannot honour the request,
+   * and inlining instead would quietly hand back a different frame layout
+   * cost than the one asked for: refuse it like any other bad descriptor.
+   */
+  if (want_gather && unlikely(!sq->hdr_chunks)) {
+    pr_warn_ratelimited("mlx5e: XDP gather header on an SQ with no header "
+                        "ring\n");
+    sq->stats->err++;
+    return;
+  }
+  max = want_gather ? MLX5E_XDP_MAX_GATHER : MLX5E_XDP_MAX_INLINE;
   /* Bounded by the hard cap and by the meta bytes actually present. Not by
    * xdptxd->len: the NIC *prepends* the inline header to the DMA'd bytes, so
    * the packet length says nothing about how long the header may be -- a
@@ -596,17 +614,19 @@ static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
    * head legitimately has len < inline_hdr_size. The resulting frame size is
    * checked against sq->hw_mtu by the caller.
    */
-  if (size > MLX5E_XDP_MAX_INLINE || size > room) {
-    pr_warn_ratelimited("mlx5e: rejecting XDP inline header of %u bytes (max "
+  if (size > max || size > room) {
+    pr_warn_ratelimited("mlx5e: rejecting XDP %s header of %u bytes (max "
                         "%u, meta room %u)\n",
-                        size, (u32)MLX5E_XDP_MAX_INLINE, room);
+                        want_gather ? "gather" : "inline", size, max, room);
     sq->stats->err++;
     return;
   }
 
   /* The min-inline path strips MLX5E_XDP_MIN_INLINE bytes off the DMA and
    * inlines them itself; a program-supplied header would silently replace them
-   * with unrelated bytes. Refuse rather than corrupt the packet.
+   * with unrelated bytes. Refuse rather than corrupt the packet. A gather
+   * header is no better off: the NIC would put the inlined bytes of the
+   * *packet* on the wire ahead of it.
    */
   if (size && sq->min_inline_mode != MLX5_INLINE_MODE_NONE) {
     pr_warn_ratelimited(
@@ -619,6 +639,7 @@ static void mlx5e_xdp_read_tx_desc(struct mlx5e_xdpsq *sq,
   *tag = desc[0];
   *inline_hdr_size = (u16)size;
   *replace = size && (desc[1] & AXDP_TX_REPLACE);
+  *gather = want_gather;
 }
 
 INDIRECT_CALLABLE_SCOPE bool
@@ -654,13 +675,22 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
    */
   u16 total_inline, inline_ds;
   bool axdp_replace;
+  /* With AXDP_TX_GATHER the program's header is not inlined at all: it goes
+   * to the header ring and gets a data segment of its own. axdp_hdr_sz is
+   * still the header's length either way (it is on the wire either way);
+   * axdp_inline_sz is the part of it that lands in the WQE.
+   */
+  bool axdp_gather;
+  u16 axdp_inline_sz;
 
   struct mlx5e_xdpsq_stats *stats = sq->stats;
 
-  mlx5e_xdp_read_tx_desc(sq, xdptxd, &axdp_tag, &axdp_hdr_sz, &axdp_replace);
+  mlx5e_xdp_read_tx_desc(sq, xdptxd, &axdp_tag, &axdp_hdr_sz, &axdp_replace,
+                         &axdp_gather);
   axdp_hdr = axdp_hdr_sz
                  ? (const u8 *)xdptxd->data - xdptxd->meta_len + AXDP_TX_DESC_LEN
                  : NULL;
+  axdp_inline_sz = axdp_gather ? 0 : axdp_hdr_sz;
 
   if (axdp_replace) {
     /* The header stands in for the packet's first axdp_hdr_sz bytes: leave
@@ -692,7 +722,7 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
     inline_hdr_sz = MLX5E_XDP_MIN_INLINE;
 
   linear = !!(dma_len - inline_hdr_sz);
-  total_inline = inline_hdr_sz + axdp_hdr_sz;
+  total_inline = inline_hdr_sz + axdp_inline_sz;
   /* For the driver's own 18-byte min-inline header this comes out as 1, i.e.
    * the !!inline_hdr_sz it replaces.
    */
@@ -700,7 +730,8 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
                   ? DIV_ROUND_UP(total_inline - sizeof(eseg->inline_hdr.start),
                                  MLX5_SEND_WQE_DS)
                   : 0;
-  ds_cnt = MLX5E_TX_WQE_EMPTY_DS_COUNT + inline_ds + linear;
+  /* + one dseg for a gather header, in front of the packet's own. */
+  ds_cnt = MLX5E_TX_WQE_EMPTY_DS_COUNT + inline_ds + axdp_gather + linear;
 
   if (xdptxd->has_frags) {
     ds_cnt += xdptxdf->sinfo->nr_frags;
@@ -747,6 +778,26 @@ mlx5e_xmit_xdp_frame(struct mlx5e_xdpsq *sq, struct mlx5e_xmit_data *xdptxd,
            inline_hdr_sz - sizeof(eseg->inline_hdr.start));
     dma_len -= inline_hdr_sz;
     dma_addr += inline_hdr_sz;
+    dseg++;
+  } else if (axdp_gather) {
+    /* The program's header, by reference. Copied into the slot that belongs
+     * to this WQE (it starts at ring index pi, and nothing else uses that slot
+     * until this WQE has completed and the ring has come round), and made
+     * visible to the device before the doorbell. The copy is not optional:
+     * on the shared-page clone path the metadata it comes from is overwritten
+     * by the program's next run, long before the NIC reads this dseg.
+     */
+    struct mlx5e_xdp_hdr_chunk *chunk =
+        &sq->hdr_chunks[pi / MLX5E_XDP_GATHER_SLOTS_PER_PAGE];
+    u32 off = (pi % MLX5E_XDP_GATHER_SLOTS_PER_PAGE) * MLX5E_XDP_GATHER_SLOT_SZ;
+    dma_addr_t slot_dma = chunk->dma + off;
+
+    memcpy((u8 *)chunk->va + off, axdp_hdr, axdp_hdr_sz);
+    dma_sync_single_for_device(sq->pdev, slot_dma, axdp_hdr_sz, DMA_TO_DEVICE);
+
+    dseg->addr = cpu_to_be64(slot_dma);
+    dseg->byte_count = cpu_to_be32(axdp_hdr_sz);
+    dseg->lkey = sq->mkey_be;
     dseg++;
   } else if (axdp_hdr_sz) {
     /* The program's header. Nothing comes off the DMA for it -- the NIC

@@ -43,6 +43,20 @@
  */
 #define AXDP_TX_REPLACE 0x80000000u
 
+/* Second flag in word 1: the NIC gets the header through a gather entry of
+ * its own instead of having it inlined into the WQE. The driver copies it from
+ * here into a per-SQ header ring and points an extra data segment at it, in
+ * front of the packet's. Combines with AXDP_TX_REPLACE.
+ *
+ * Allows headers up to AXDP_TX_MAX_GATHER bytes instead of AXDP_TX_MAX_INLINE
+ * and keeps the WQE at one WQEBB (inline goes to two above 18 bytes), at the
+ * price of an extra PCIe read per frame. Only on the XDP_TX SQ, with xdp_tx_mpwqe off and min_inline_mode
+ * NONE, exactly like the inline header. Keep in sync with AXDP_TX_GATHER and
+ * MLX5E_XDP_MAX_GATHER in mlx5/core/en/xdp.h.
+ */
+#define AXDP_TX_GATHER 0x40000000u
+#define AXDP_TX_MAX_GATHER 128
+
 /* Bytes of metadata the driver puts in front of a *copy* of a packet, holding
  * the 1-based copy index. Same value as XDP_CLONE_META_SIZE in the patched
  * uapi headers, repeated here so that this builds against stock ones too.
@@ -72,7 +86,8 @@ static __always_inline int __axdp_stamp(struct xdp_md *ctx, __u32 tag,
   __u32 *desc = (void *)(long)ctx->data_meta;
   void *data = (void *)(long)ctx->data;
 
-  if (hdr_len > AXDP_TX_MAX_INLINE)
+  if (hdr_len > ((flags & AXDP_TX_GATHER) ? AXDP_TX_MAX_GATHER
+                                          : AXDP_TX_MAX_INLINE))
     return -1;
   if ((void *)desc + AXDP_TX_DESC_LEN + hdr_len > data)
     return -1;
@@ -97,6 +112,20 @@ static __always_inline int axdp_stamp_tx(struct xdp_md *ctx, __u32 tag,
 static __always_inline int axdp_stamp_tx_replace(struct xdp_md *ctx, __u32 tag,
                                                  __u32 hdr_len) {
   return __axdp_stamp(ctx, tag, hdr_len, AXDP_TX_REPLACE);
+}
+
+/* Push and replace again, the header handed over by gather instead of inline
+ * (AXDP_TX_GATHER above).
+ */
+static __always_inline int axdp_stamp_tx_gather(struct xdp_md *ctx, __u32 tag,
+                                                __u32 hdr_len) {
+  return __axdp_stamp(ctx, tag, hdr_len, AXDP_TX_GATHER);
+}
+
+static __always_inline int axdp_stamp_tx_gather_replace(struct xdp_md *ctx,
+                                                        __u32 tag,
+                                                        __u32 hdr_len) {
+  return __axdp_stamp(ctx, tag, hdr_len, AXDP_TX_GATHER | AXDP_TX_REPLACE);
 }
 
 /* Tag only, no inline header. */

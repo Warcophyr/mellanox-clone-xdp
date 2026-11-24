@@ -1412,6 +1412,75 @@ static int mlx5e_alloc_xdpsq_db(struct mlx5e_xdpsq *sq, int numa)
 	return 0;
 }
 
+/* The A-XDP gather header ring (en/xdp.h, AXDP_TX_GATHER). Safe on a ring that
+ * was only partly built: chunks are filled in order and the first one without
+ * a page ends the walk.
+ */
+static void mlx5e_free_xdpsq_hdr_ring(struct mlx5e_xdpsq *sq)
+{
+	u32 i;
+
+	if (!sq->hdr_chunks)
+		return;
+
+	for (i = 0; i < sq->hdr_nchunks; i++) {
+		struct mlx5e_xdp_hdr_chunk *chunk = &sq->hdr_chunks[i];
+
+		if (!chunk->page)
+			break;
+		dma_unmap_page(sq->pdev, chunk->dma, PAGE_SIZE, DMA_TO_DEVICE);
+		__free_page(chunk->page);
+	}
+
+	kvfree(sq->hdr_chunks);
+	sq->hdr_chunks = NULL;
+	sq->hdr_nchunks = 0;
+}
+
+static int mlx5e_alloc_xdpsq_hdr_ring(struct mlx5e_xdpsq *sq, int numa)
+{
+	u32 wq_sz = mlx5_wq_cyc_get_size(&sq->wq);
+	u32 nchunks, i;
+
+	BUILD_BUG_ON(PAGE_SIZE % MLX5E_XDP_GATHER_SLOT_SZ);
+	BUILD_BUG_ON(!is_power_of_2(MLX5E_XDP_GATHER_SLOTS_PER_PAGE));
+
+	/* One slot per WQEBB, see MLX5E_XDP_GATHER_SLOT_SZ. */
+	nchunks = DIV_ROUND_UP(wq_sz, MLX5E_XDP_GATHER_SLOTS_PER_PAGE);
+	sq->hdr_chunks = kvzalloc_node(array_size(nchunks,
+						  sizeof(*sq->hdr_chunks)),
+				       GFP_KERNEL, numa);
+	if (!sq->hdr_chunks)
+		return -ENOMEM;
+	sq->hdr_nchunks = nchunks;
+
+	for (i = 0; i < nchunks; i++) {
+		struct mlx5e_xdp_hdr_chunk *chunk = &sq->hdr_chunks[i];
+		struct page *page;
+		dma_addr_t dma;
+
+		page = alloc_pages_node(numa, GFP_KERNEL | __GFP_ZERO, 0);
+		if (!page)
+			goto err_free;
+
+		dma = dma_map_page(sq->pdev, page, 0, PAGE_SIZE, DMA_TO_DEVICE);
+		if (dma_mapping_error(sq->pdev, dma)) {
+			__free_page(page);
+			goto err_free;
+		}
+
+		chunk->page = page;
+		chunk->va = page_address(page);
+		chunk->dma = dma;
+	}
+
+	return 0;
+
+err_free:
+	mlx5e_free_xdpsq_hdr_ring(sq);
+	return -ENOMEM;
+}
+
 static int mlx5e_alloc_xdpsq(struct mlx5e_channel *c,
 			     struct mlx5e_params *params,
 			     struct xsk_buff_pool *xsk_pool,
@@ -1451,8 +1520,25 @@ static int mlx5e_alloc_xdpsq(struct mlx5e_channel *c,
 	if (err)
 		goto err_sq_wq_destroy;
 
+	/* Only the XDP_TX SQ of a regular RQ ever sees an A-XDP descriptor:
+	 * mlx5e_xmit_xdp_buff() is the only place that sets meta_len, and the
+	 * redirect and XSK SQs are not reached through it. Nor an MPWQE SQ:
+	 * mlx5e_xmit_xdp_frame_mpwqe() ignores the descriptor altogether, so a
+	 * ring there would be wq_sz * MLX5E_XDP_GATHER_SLOT_SZ bytes never used.
+	 * Toggling xdp_tx_mpwqe reopens the channels, which rebuilds this.
+	 */
+	sq->hdr_chunks = NULL;
+	sq->hdr_nchunks = 0;
+	if (!is_redirect && !xsk_pool && !param->is_mpw) {
+		err = mlx5e_alloc_xdpsq_hdr_ring(sq, cpu_to_node(c->cpu));
+		if (err)
+			goto err_free_db;
+	}
+
 	return 0;
 
+err_free_db:
+	mlx5e_free_xdpsq_db(sq);
 err_sq_wq_destroy:
 	mlx5_wq_destroy(&sq->wq_ctrl);
 
@@ -1461,6 +1547,7 @@ err_sq_wq_destroy:
 
 static void mlx5e_free_xdpsq(struct mlx5e_xdpsq *sq)
 {
+	mlx5e_free_xdpsq_hdr_ring(sq);
 	mlx5e_free_xdpsq_db(sq);
 	mlx5_wq_destroy(&sq->wq_ctrl);
 }

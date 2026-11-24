@@ -497,6 +497,8 @@ typedef bool (*mlx5e_fp_xmit_xdp_frame)(struct mlx5e_xdpsq *,
 					int,
 					struct xsk_tx_metadata *);
 
+struct mlx5e_xdp_hdr_chunk;
+
 struct mlx5e_xdpsq {
 	/* data path */
 
@@ -531,6 +533,11 @@ struct mlx5e_xdpsq {
 	u8                         min_inline_mode;
 	unsigned long              state;
 	unsigned int               hw_mtu;
+	/* A-XDP gather header ring (en/xdp.h, AXDP_TX_GATHER), NULL on the SQs
+	 * that never carry a descriptor.
+	 */
+	struct mlx5e_xdp_hdr_chunk *hdr_chunks;
+	u32                        hdr_nchunks;
 
 	/* control path */
 	struct mlx5_wq_ctrl        wq_ctrl;
