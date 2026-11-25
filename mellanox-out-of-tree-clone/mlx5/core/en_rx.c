@@ -1981,7 +1981,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
           rq->stats->xdp_drop++;
           /* Release the copies allocated so far, or they leak. */
           while (--i >= 0)
-            page_pool_unref_page(page[i], 1);
+            page_pool_put_full_page(rq->page_pool, page[i], true);
           return NULL;
         }
         own[i] = true;
@@ -2101,7 +2101,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
          * back too; the hand-off cases cleared own[i] above.
          */
         if (own[i]) {
-          page_pool_unref_page(page[i], 1);
+          page_pool_put_full_page(rq->page_pool, page[i], true);
           own[i] = false;
         }
 
@@ -2112,7 +2112,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
            */
           while (++i < num_copy)
             if (own[i]) {
-              page_pool_unref_page(page[i], 1);
+              page_pool_put_full_page(rq->page_pool, page[i], true);
               own[i] = false;
             }
           goto xdp_clone_pass_exit;
@@ -2258,7 +2258,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
         if (unlikely(!page[i])) {
           int j;
           for (j = 0; j < i; j++)
-            page_pool_unref_page(page[j], 1);
+            page_pool_put_full_page(rq->page_pool, page[j], true);
           trace_xdp_exception(rq->netdev, prog, XDP_ABORTED);
           rq->stats->xdp_drop++;
           goto xdp_clone_tx_exit;
@@ -2415,7 +2415,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
          * had just given back.
          */
         if (own[i]) {
-          page_pool_unref_page(page[i], 1);
+          page_pool_put_full_page(rq->page_pool, page[i], true);
           own[i] = false;
         }
 
@@ -2425,7 +2425,7 @@ static struct sk_buff *mlx5e_skb_from_cqe_linear(struct mlx5e_rq *rq,
            */
           while (++i < num_copy)
             if (own[i]) {
-              page_pool_unref_page(page[i], 1);
+              page_pool_put_full_page(rq->page_pool, page[i], true);
               own[i] = false;
             }
           goto xdp_clone_tx_exit;
