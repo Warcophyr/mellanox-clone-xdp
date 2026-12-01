@@ -69,6 +69,14 @@
  * unvalidated length here is copied straight into the WQ ring past
  * eseg->inline_hdr.start, i.e. kernel memory corruption.
  *
+ * On the shared-page clone path (a descriptor stamped on the original of
+ * XDP_CLONE_TX or XDP_CLONE_PASS) the same descriptor also shapes what goes up
+ * the stack: an emission that is passed -- the original of XDP_CLONE_PASS, or
+ * a copy returning XDP_PASS -- gets a copy of the frame with the header pushed
+ * or replaced as it would be on the wire (en_rx.c: mlx5e_axdp_pass_skb()). A
+ * program that wants the shared page but an untouched original stamps a
+ * zero-length header (axdp_stamp_tag()).
+ *
  * Only the regular-WQE TX path carries the descriptor. With xdp_tx_mpwqe on a
  * single-buffer packet goes through mlx5e_xmit_xdp_frame_mpwqe() instead,
  * which shares one eseg between many packets and so has nowhere to put it; it
